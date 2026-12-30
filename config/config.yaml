@@ -1,0 +1,385 @@
+# =============================================================================
+# Multi-Modal Geospatial Data Fusion and Generation with Responsible AI Practice
+# =============================================================================
+#
+# SECTION 1 (paths) is the only part you have to fill in. Every `null` there is
+# a file, folder, date or column name that belongs to your copy of the data.
+# Nothing runs until they are set: `python -m geofusion check` lists what is
+# missing. No data is shipped with this repository.
+#
+# SECTIONS 2-8 hold every setting used by the code. Comments say where a value
+# comes from:
+#     [Table 2], [Sec 5.2], [Eq 13] ...  stated in the paper
+#     [open]                             not stated in the paper; see
+#                                        docs/OPEN_CHOICES.md before changing
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# 1. PATHS - set these
+# -----------------------------------------------------------------------------
+# path : file, folder (all rasters in it are mosaicked) or glob pattern
+# date : acquisition or publication date, YYYY-MM-DD. This is the timestamp of
+#        Eq 1 and is written to the provenance certificate.
+# layer: optional layer name, for GeoPackage or File Geodatabase sources
+# where: optional attribute filter, e.g. {field: flood_zone, values: [FZ3]}
+paths:
+  output_dir: null                 # results, checkpoints and cache go here
+
+  chelmsford:
+    study_area: {path: null}                      # polygon of the study area
+    wards:      {path: null, id_field: null}      # 22 ward polygons, ward code column
+    labels:     {path: null, date: null, risk_field: null}   # EA Risk of Flooding from Rivers and Sea
+    R1:         {path: null, date: null}          # LiDAR DEM
+    R2:         {path: null, date: null}          # land cover raster
+    R3:                                           # Sentinel-2 L2A, one folder per date
+      - {path: null, date: null}
+      - {path: null, date: null}
+      - {path: null, date: null}
+    V1:         {path: null, date: null}          # OS river network (lines)
+    V2:         {path: null, date: null}          # OS road network (lines)
+    V3:         {path: null, date: null}          # EA Flood Zone 3 (polygons)
+    V4:         {path: null, date: null}          # EA Flood Zone 2 (polygons)
+    V5:         {path: null, date: null}          # EA future flood scenario (polygons)
+
+  leeds:
+    study_area: {path: null}
+    wards:      {path: null, id_field: null}
+    labels:     {path: null, date: null, risk_field: null}
+    R1:         {path: null, date: null}
+    R2:         {path: null, date: null}
+    R3:
+      - {path: null, date: null}
+      - {path: null, date: null}
+      - {path: null, date: null}
+    V1:         {path: null, date: null}
+    V2:         {path: null, date: null}          # OS MasterMap road network
+    V3:         {path: null, date: null}
+    V4:         {path: null, date: null}
+    V5:         {path: null, date: null}
+
+
+# -----------------------------------------------------------------------------
+# 2. SITES AND LABELS
+# -----------------------------------------------------------------------------
+sites:
+  primary: chelmsford              # RQ1-RQ4 and all robustness checks [Table 6]
+  generalisation: leeds            # RQ5 only, no retuning [Table 6]
+  chelmsford:
+    expected_layers: 35            # [Table 6]
+    excluded_layers: []
+    training_records: 240000       # 60,000 per class [Table 2]
+  leeds:
+    expected_layers: 32            # [Table 6]
+    # [open] the paper gives the total (32) but not which layers differ
+    excluded_layers: [lc_mountain_heath_bog, lc_saltwater, lc_coastal]
+    training_records: 207000       # [Sec 5.8]
+
+labels:
+  classes: [High, Moderate, Low, Negligible]      # ordered from highest risk
+  positive_class: High                            # class used for TPR and sEOD [Fig 4]
+  bands:                                          # EA likelihood band -> class [Sec 5.2]
+    High: High
+    Medium: Moderate
+    Low: Low
+    Very Low: Negligible
+  outside_polygons: Negligible                    # [open] study-area pixels in no EA polygon
+
+
+# -----------------------------------------------------------------------------
+# 3. PHASE 1 - DATA PREPARATION
+# -----------------------------------------------------------------------------
+harmonisation:
+  crs: "EPSG:32630"                # [Sec 4.1]
+  resolution_m: 10                 # [Sec 5.3]
+  edge_buffer_m: 1000              # [open] margin read around the study area so that
+                                   # terrain, distance and density have no edge effect
+  quality:                         # share of valid pixels a layer needs [Sec 4.1]
+    tau_satellite: 0.50
+    tau_static: 0.70
+
+  sentinel2:                       # R3, temporal median compositing [Table 7]
+    files:                         # glob patterns inside each date folder (L2A names)
+      blue:  "**/*B02_10m.jp2"
+      green: "**/*B03_10m.jp2"
+      red:   "**/*B04_10m.jp2"
+      nir:   "**/*B08_10m.jp2"
+      swir1: "**/*B11_20m.jp2"
+      swir2: "**/*B12_20m.jp2"
+      scl:   "**/*SCL_20m.jp2"
+    metadata: "**/MTD_MSIL2A.xml"  # reflectance scale and offset are read from here
+    masked_scl_classes: [0, 1, 3, 8, 9, 10]   # [open] no data, saturated, shadow, cloud, cirrus
+
+  dem:                             # R1, terrain-conditioned interpolation [Table 7]
+    seam_width_m: 30               # [open] band around ward boundaries that is smoothed
+    spatial_sigma_m: 20            # [open]
+    elevation_sigma_m: 0.5         # [open] keeps real breaks of slope
+  landcover:                       # R2, majority resampling [Table 7]
+    classes:                       # [open] UKCEH Land Cover Map codes, aggregate classes
+      broadleaf_woodland: [1]
+      coniferous_woodland: [2]
+      arable: [3]
+      improved_grassland: [4]
+      semi_natural_grassland: [5, 6, 7, 8]
+      mountain_heath_bog: [9, 10, 11, 12]
+      saltwater: [13]
+      freshwater: [14]
+      coastal: [15, 16, 17, 18, 19]
+      built_up: [20, 21]
+  flood:                           # V3 and V4, morphological filtering [Table 7]
+    filter_size_px: 3              # [open]
+    filtered_sources: [V3, V4]
+  lines:                           # V1 and V2, proximity and density [Table 7]
+    sample_spacing_m: 1.0          # [open] spacing used to measure line length per cell
+
+# The feature stack. The paper states the totals (35 and 32), 11 Sentinel-2
+# layers from three dates, three flood layers, and the 14 groups of Fig 6.
+# [open] It does not list the 35 layers one by one, so this breakdown is ours.
+# `acquisition` counts the R3 dates from 0. `radius_m` is the density kernel.
+layers:
+  - {name: s2_blue,    source: R3, group: RGB,  op: composite_band, band: blue}
+  - {name: s2_green,   source: R3, group: RGB,  op: composite_band, band: green}
+  - {name: s2_red,     source: R3, group: RGB,  op: composite_band, band: red}
+  - {name: s2_nir,     source: R3, group: RGB,  op: composite_band, band: nir}
+  - {name: s2_swir1,   source: R3, group: RGB,  op: composite_band, band: swir1}
+  - {name: s2_swir2,   source: R3, group: RGB,  op: composite_band, band: swir2}
+  - {name: s2_ndvi_t1, source: R3, group: NDVI series, op: index, bands: [nir, red], acquisition: 0}
+  - {name: s2_ndvi_t2, source: R3, group: NDVI series, op: index, bands: [nir, red], acquisition: 1}
+  - {name: s2_ndvi_t3, source: R3, group: NDVI series, op: index, bands: [nir, red], acquisition: 2}
+  - {name: s2_ndwi,    source: R3, group: NDWI, op: composite_index, bands: [green, nir]}
+  - {name: s2_ndbi,    source: R3, group: NDBI, op: composite_index, bands: [swir1, nir]}
+  - {name: dem_elevation,  source: R1, group: Elevation, op: elevation}
+  - {name: dem_slope,      source: R1, group: Slope, op: slope}
+  - {name: dem_aspect_sin, source: R1, group: Aspect, op: aspect_sin}
+  - {name: dem_aspect_cos, source: R1, group: Aspect, op: aspect_cos}
+  - {name: dem_flow_accumulation, source: R1, group: Flow accumulation, op: flow_accumulation}
+  - {name: lc_broadleaf_woodland,     source: R2, group: Land cover, op: class, class: broadleaf_woodland}
+  - {name: lc_coniferous_woodland,    source: R2, group: Land cover, op: class, class: coniferous_woodland}
+  - {name: lc_arable,                 source: R2, group: Land cover, op: class, class: arable}
+  - {name: lc_improved_grassland,     source: R2, group: Land cover, op: class, class: improved_grassland}
+  - {name: lc_semi_natural_grassland, source: R2, group: Land cover, op: class, class: semi_natural_grassland}
+  - {name: lc_mountain_heath_bog,     source: R2, group: Land cover, op: class, class: mountain_heath_bog}
+  - {name: lc_saltwater,              source: R2, group: Land cover, op: class, class: saltwater}
+  - {name: lc_freshwater,             source: R2, group: Land cover, op: class, class: freshwater}
+  - {name: lc_coastal,                source: R2, group: Land cover, op: class, class: coastal}
+  - {name: lc_built_up,               source: R2, group: Land cover, op: class, class: built_up}
+  - {name: river_proximity,     source: V1, group: River proximity, op: proximity}
+  - {name: river_density_250m,  source: V1, group: River density, op: density, radius_m: 250}
+  - {name: river_density_1000m, source: V1, group: River density, op: density, radius_m: 1000}
+  - {name: road_proximity,      source: V2, group: Road proximity, op: proximity}
+  - {name: road_density_250m,   source: V2, group: Road density, op: density, radius_m: 250}
+  - {name: road_density_1000m,  source: V2, group: Road density, op: density, radius_m: 1000}
+  - {name: flood_zone_3,        source: V3, group: Flood vectors, op: presence}
+  - {name: flood_zone_2,        source: V4, group: Flood vectors, op: presence}
+  - {name: flood_future,        source: V5, group: Flood vectors, op: presence}
+
+# Row order of Fig 6
+layer_groups: [NDVI series, NDBI, RGB, NDWI, Elevation, Slope, Aspect, Flow accumulation,
+               Flood vectors, Land cover, Road proximity, Road density, River proximity, River density]
+
+# Single-source baselines [Table 5]
+single_sources:
+  flood_vectors: [V3, V4, V5]
+  sentinel2: [R3]
+  dem: [R1]
+  landcover: [R2]
+  roads: [V2]
+  rivers: [V1]
+
+fusion:
+  pca_variance: 0.999              # cumulative variance retained [Sec 5.3]
+
+fairness:
+  tau_zpr: 0.05                    # [open] tolerated |F_z - mean F| in Eq 3
+  min_positives_per_zone: 5        # [open] wards with fewer positive test pixels give no TPR
+  ipf_max_iterations: 200          # zone x class allocation
+  ipf_tolerance: 1.0e-6
+  low_coverage: 0.30               # wards drawn as cloud-affected in Fig 3
+
+transparency:
+  mct_threshold: 0.70              # a component at or above this is traced to one group [Sec 5.5]
+
+anonymity:                         # spatial k-anonymity [Sec 5.3]
+  cell_m: 50
+  k: 5
+
+
+# -----------------------------------------------------------------------------
+# 4. PHASE 2 - CONDITIONAL GENERATIVE TRAINING
+# -----------------------------------------------------------------------------
+cgan:
+  noise_dim: 128                   # [Table 1]
+  generator_hidden: [256, 256, 256]       # three FC layers [Table 1]; widths [open]
+  discriminator_hidden: [256, 256, 256]   # three FC layers [Table 1]; widths [open]
+  leaky_slope: 0.2                 # [Table 1]
+  dropout: 0.3                     # [Table 1]
+  learning_rate: 2.0e-4            # [Table 2]
+  betas: [0.5, 0.999]              # [Table 2]
+  batch_size: 1024                 # [Table 2]
+  max_epochs: 500                  # over all feedback iterations [Table 2]
+  fairness_weight: 0.1             # lambda in Eq 8 [Table 2]
+  seod_target: 0.05                # [Sec 6.1]
+  stop_window_epochs: 10           # [Sec 4.2, Task 2.2]
+  stop_bce_range: 0.005            # [Sec 4.2, Task 2.2]
+  synthetic_samples: 71289         # [Sec 5.5]
+
+privacy:
+  delta: 1.0e-5                    # [Table 2]
+  clip_norm: 1.0                   # [Table 2]
+  noise_multiplier:                # target epsilon -> sigma [Table 2]
+    1: 5.96
+    5: 1.56
+    10: 1.02
+
+monitoring:                        # Tasks 2.5 and 3.3
+  every_epochs: 10                 # [open]
+  batch: 1024                      # [open] generated samples inspected each time
+  integrated_gradient_steps: 50    # [open]
+  sac_neighbours: 8                # [open] spatial neighbours per sample
+  sac_drop: 0.20                   # [open] fall in SAC between checks that counts as sudden
+  min_components: 3                # attribution on fewer components is collapse [Sec 4.3, Task 3.3]
+  mass_share: 0.95                 # [open] share of attribution those components must hold
+  min_modality_share: 0.10         # [open] generated/real variance share of a group
+
+
+# -----------------------------------------------------------------------------
+# 5. PHASE 3 - VALIDATION AND FEEDBACK
+# -----------------------------------------------------------------------------
+classifier:                        # Random Forest [Table 5]
+  n_estimators: 500
+  max_depth: 20
+  class_weight: balanced
+
+split:
+  test_share: 0.20                 # stratified by ward and class [Sec 5.2]
+  validation_share: 0.10           # of the training part [Sec 5.2]
+
+blocked_validation:                # [Sec 5.12]
+  folds: 5
+  buffer_m: 300
+  variogram_max_lag_m: 3000        # [open] label variogram used to check the buffer
+
+feedback:
+  tolerance: 0.005                 # Eq 13
+  max_iterations: 10               # [open] the privacy budget and max_epochs stop it earlier
+  step_max: 1.0                    # [open] cosine-annealed step of Eq 12
+  step_min: 0.1                    # [open]
+  convergence_metrics: [macro_f1, seod, zpr, sfid_score]   # [open] see docs/OPEN_CHOICES.md
+
+spatial_fidelity:
+  variogram_max_lag_m: 3000        # [open]
+  variogram_bin_m: 50              # [open]
+
+membership_inference:
+  samples: 3800                    # members, and the same number of non-members [Sec 5.5]
+  shadow_models: 4                 # [open]
+  attack_regularisation: 1.0       # [open] logistic-regression attack model
+  bootstrap: 2000                  # [open] resamples for the 95% interval
+  permutations: 2000               # [open]
+  confidence: 0.95                 # [Sec 5.5]
+  false_positive_rate: 0.01        # [Sec 5.5]
+  warning_auc: 0.55                # [Sec 4.3, Task 3.2]
+
+post_hoc:                          # condition A5 [Sec 4.3, Sec 5.10]
+  laplace_epsilon: 5
+  sensitivity_quantiles: [0.25, 0.75]   # [open] feature spread used as Laplace sensitivity
+
+
+# -----------------------------------------------------------------------------
+# 6. PHASE 4 - EXPLANATION
+# -----------------------------------------------------------------------------
+explanation:
+  gwfa:
+    anchors: 2000                  # [open] training locations s_i of Eq 14
+    local_neighbours: 500          # [open] pixels in each local model (adaptive kernel)
+    ridge: 1.0                     # [open]
+    map_neighbours: 20             # [open] anchors that set the bandwidth h at s
+    upland_quantile: 0.75          # [open] elevation quantile outlined as upland in Fig 8
+    figure_groups: [NDVI series, Elevation, Flood vectors]      # [Fig 8]
+  csd:
+    candidates: 3                  # [open] nearest points of the target class tried
+    bisection_steps: 12            # [open]
+    pool: 20000                    # [open] real pixels searched for candidates
+    from_class: High               # [Fig 9]
+    to_class: Moderate             # [Fig 9]
+    suds_sites: 7                  # [Fig 9]
+    suds_classes: [High, Moderate] # [open] predicted classes in which a site may be placed
+    suds_spacing_m: 1000           # [open] minimum distance between sites
+  attribution_divergence:
+    threshold: 0.05                # [Sec 5.7]
+    smoothing: 1.0e-6
+  adversarial:
+    epsilons: [0.01, 0.02, 0.03, 0.05, 0.07, 0.10]              # [Fig 11]
+    operational_limit: 0.05        # [Sec 5.7]
+    samples: 5000                  # [open]
+    pgd_steps: 10                  # [open]
+    pgd_step_ratio: 0.25           # [open] step size as a share of epsilon
+    range_quantiles: [0.01, 0.99]  # [open] feature range that epsilon is relative to
+    surrogate:                     # [open] a Random Forest has no gradient, see docs
+      hidden: [256, 256]
+      epochs: 30
+      batch_size: 1024
+      learning_rate: 1.0e-3
+
+
+# -----------------------------------------------------------------------------
+# 7. CONDITIONS AND BASELINE GENERATORS
+# -----------------------------------------------------------------------------
+conditions:                        # [Table 4, Table 9]
+  A0:    {label: "A0: Full approach",               epsilon: 5,    fairness_penalty: true,  geo_stratified: true,  feedback: true,  post_hoc: false}
+  A1:    {label: "A1: Remove sEOD penalty",         epsilon: 5,    fairness_penalty: false, geo_stratified: true,  feedback: true,  post_hoc: false}
+  A2:    {label: "A2: Remove DP-SGD",               epsilon: null, fairness_penalty: true,  geo_stratified: true,  feedback: true,  post_hoc: false}
+  A3:    {label: "A3: Remove geo-stratified samp.", epsilon: 5,    fairness_penalty: true,  geo_stratified: false, feedback: true,  post_hoc: false}
+  A4:    {label: "A4: Remove feedback loop",        epsilon: 5,    fairness_penalty: true,  geo_stratified: true,  feedback: false, post_hoc: false}
+  A5:    {label: "A5: Post-hoc R-AI",               epsilon: null, fairness_penalty: false, geo_stratified: false, feedback: false, post_hoc: true}
+  eps1:  {label: "Full approach, epsilon 1",        epsilon: 1,    fairness_penalty: true,  geo_stratified: true,  feedback: true,  post_hoc: false}
+  eps10: {label: "Full approach, epsilon 10",       epsilon: 10,   fairness_penalty: true,  geo_stratified: true,  feedback: true,  post_hoc: false}
+
+baselines:                         # Table 17. Model settings are [open]
+  ctgan:
+    label: "CTGAN"
+    epochs: 300
+    batch_size: 500
+    pac: 10
+    embedding_dim: 128
+    generator_dim: [256, 256]
+    discriminator_dim: [256, 256]
+    learning_rate: 2.0e-4
+    weight_decay: 1.0e-6
+    discriminator_steps: 1
+  dpctgan:
+    label: "DP-CTGAN"
+    epsilon: 5                     # same privacy budget as the proposed method [Sec 5.12]
+    embedding_dim: 128
+    generator_dim: [256, 256]
+    discriminator_dim: [256, 256]
+    dropout: 0.5
+    leaky_slope: 0.2
+    gumbel_tau: 0.2
+    learning_rate: 2.0e-4
+    betas: [0.5, 0.9]
+    weight_decay: 1.0e-6
+  tabddpm:
+    label: "TabDDPM"
+    timesteps: 1000
+    hidden: [512, 512, 512]
+    embedding_dim: 128
+    dropout: 0.0
+    learning_rate: 1.0e-3
+    weight_decay: 1.0e-4
+    batch_size: 4096
+    steps: 30000
+    cosine_offset: 0.008
+    max_beta: 0.999
+    ema_decay: 0.999
+
+
+# -----------------------------------------------------------------------------
+# 8. RUN CONTROL
+# -----------------------------------------------------------------------------
+run:
+  seeds: [42, 123, 256, 512, 1024]     # [Sec 5]
+  device: auto                         # auto, cuda or cpu, for PyTorch
+  forest_backend: auto                 # auto, cuml or sklearn
+  jobs: -1                             # CPU workers for scikit-learn
+  figure_dpi: 300
