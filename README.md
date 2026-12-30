@@ -66,14 +66,7 @@ Replace `load_chelmsford()` in `main.py`. The pipeline expects a dict:
 
 ## Citation
 
-```bibtex
-@article{hassan2026multimodal,
-  title={Multi-Modal Geospatial Data Fusion and Generation with Responsible AI Practice},
-  author={Hassan, Muhammad and Sardar, Bilal and Islam, Shareeful and Imani, Maryam and Hakiri, Akram},
-  journal={Transactions in GIS},
-  year={2026}
-}
-```
+
 
 ## Code
 
